@@ -224,16 +224,17 @@ public class PutAction extends FileAction {
             
             // truncate: do not recreate file with wrong owner
             StandardOpenOption openOption = StandardOpenOption.TRUNCATE_EXISTING;
-            DigestOutputStream out = new DigestOutputStream(
-                Files.newOutputStream(target, StandardOpenOption.WRITE, openOption), md);
-            ByteCountOutputStream bcos = new ByteCountOutputStream(out);
-            
-            putStarted = true;
-            MultiBufferIO io = new MultiBufferIO();
-            io.copy(in, bcos);
-            bcos.flush();
-            log.debug("copy: done " + target);
-            bytesWritten = bcos.getByteCount();
+            // MultiBufferIO.copy does not close its streams: an unclosed file handle keeps the file
+            // open on NFS, so a later delete leaves a .nfsXXXX file and the parent cannot be removed
+            try (ByteCountOutputStream bcos = new ByteCountOutputStream(new DigestOutputStream(
+                    Files.newOutputStream(target, StandardOpenOption.WRITE, openOption), md))) {
+                putStarted = true;
+                MultiBufferIO io = new MultiBufferIO();
+                io.copy(in, bcos);
+                bcos.flush();
+                log.debug("copy: done " + target);
+                bytesWritten = bcos.getByteCount();
+            }
 
             URI expectedMD5 = syncInput.getDigest();
             byte[] md5 = md.digest();
