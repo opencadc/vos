@@ -114,14 +114,16 @@ public class GetAction extends HeadAction {
                 syncOutput.setCode(204);
             } else {
                 Path source = nodePersistence.nodeToPath(nodeURI);
-                InputStream in = new FileInputStream(source.toFile());
-                out = new ByteCountOutputStream(syncOutput.getOutputStream());
-                MultiBufferIO io = new MultiBufferIO();
-                log.debug("Starting copy of file " + source);
-                io.copy(in, out);
-                out.flush();
-                log.debug("Completed copy of file " + source);
-                out.flush();
+                // MultiBufferIO.copy does not close its streams: an unclosed file handle keeps the file
+                // open on NFS, so a later delete leaves a .nfsXXXX file and the parent cannot be removed
+                try (InputStream in = new FileInputStream(source.toFile())) {
+                    out = new ByteCountOutputStream(syncOutput.getOutputStream());
+                    MultiBufferIO io = new MultiBufferIO();
+                    log.debug("Starting copy of file " + source);
+                    io.copy(in, out);
+                    out.flush();
+                    log.debug("Completed copy of file " + source);
+                }
             }
         } catch (AccessDeniedException ex) {
             throw new RuntimeException("CONFIG: unexpected read fail", ex);
