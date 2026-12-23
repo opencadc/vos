@@ -73,16 +73,19 @@ import ca.nrc.cadc.io.ResourceIterator;
 import ca.nrc.cadc.net.ResourceAlreadyExistsException;
 import ca.nrc.cadc.net.ResourceNotFoundException;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.FileVisitor;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
@@ -91,8 +94,11 @@ import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.text.DateFormat;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedList;
@@ -442,7 +448,22 @@ class NodeUtil {
         return pathToNode(np);
     }
     
-    // move without rename
+    /**
+     * Move a node to a destination container, optionally with a new name.
+     *
+     * <p>The move is a rename(2), which is atomic and preserves everything. A rename fails with
+     * EXDEV when the source and destination are in different file systems: different mounts,
+     * and also different CephFS quota realms, i.e. moving between two allocations that have a quota.
+     * In that case the node is copied with everything preserved (see TreeCopier) and the source
+     * is deleted only after the whole copy succeeded, so a failure never loses data: a failed
+     * copy is rolled back and the source is left untouched.
+     *
+     * @param source the node to move
+     * @param destDir the destination container
+     * @param owner the caller; becomes the owner of the moved node (not of its descendants)
+     * @param destName new name, null to keep the source name
+     * @throws IOException if the move fails
+     */
     public void move(VOSURI source, VOSURI destDir, PosixPrincipal owner, String destName) throws IOException {
         Path sourcePath = nodeToPath(root, source);
         if (destName == null) {
@@ -453,37 +474,93 @@ class NodeUtil {
         log.debug("atomic move: " + sourcePath + " -> " + destPath);
         try {
             Files.move(sourcePath, destPath, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException atomicMoveNotSupportedException) {
-            log.error("Atomic move failed: " + atomicMoveNotSupportedException.getMessage());
-            // Atomic move is not supported by the underlying storage system.  Fall back to a copy and delete (non-atomic) method.
-            Files.copy(sourcePath, destPath);
-
-            // TODO: Deleting without knowing if the copy succeeded is dangerous!
-            // TODO: Is checksum validation worthwhile here?
-            // TODO: We could check length, but the toFile() method requires both Paths to be in the default filesystem, which may be why the
-            // TODO: AtomicMoveNotSupportedException was thrown to begin with.
-            Files.delete(sourcePath);
+        } catch (AtomicMoveNotSupportedException ex) {
+            log.info("atomic move not supported (" + ex.getReason() + "): copy and delete " + sourcePath + " -> " + destPath);
+            moveByCopy(sourcePath, destPath);
         }
 
         Integer group = getDefaultGroup(owner);
         setPosixOwnerGroup(destPath, owner.getUidNumber(), group);
     }
 
-    public void copy(VOSURI source, VOSURI destDir, PosixPrincipal owner) throws IOException {
+    // move fallback: lossless copy, then delete the source tree
+    void moveByCopy(Path sourcePath, Path destPath) throws IOException {
+        TreeCopier tc = new TreeCopier(sourcePath, destPath, null, null);
+        tc.copy(); // rolls back and rethrows on failure: the source is still complete
+        try {
+            deleteTree(sourcePath);
+        } catch (IOException ex) {
+            // the destination is complete so no data is lost, but the caller has to know that
+            // part of the source is still there (e.g. a file held open over NFS)
+            throw new IOException("moved " + sourcePath.getFileName() + " but failed to remove the source: " + ex, ex);
+        }
+    }
+
+    /**
+     * Copy a node to a destination container (VOSpace copyNode). A container is copied
+     * recursively. Every copied node is created as if it had been newly created in the
+     * destination by the caller (see TreeCopier for the exact rules); the source is not
+     * modified. If the copy fails, everything created so far is removed.
+     *
+     * @param source the node to copy
+     * @param destDir the destination container
+     * @param owner the caller; becomes the owner of all copied nodes
+     * @param destName name of the copy, null to keep the source name
+     * @throws IOException if the copy fails; see isQuotaExceeded() for quota failures
+     */
+    public void copy(VOSURI source, VOSURI destDir, PosixPrincipal owner, String destName) throws IOException {
         Integer group = getDefaultGroup(owner);
         assertNotNull("group", group);
-
-        Path sourcePath = nodeToPath(root, source);
-        VOSURI destWithName = new VOSURI(URI.create(destDir.toString() + "/" + source.getName()));
-        Path destPath = nodeToPath(root, destWithName);
-        // follow links
-        if (Files.isDirectory(sourcePath)) {
-            Files.walkFileTree(sourcePath, new CopyVisitor(root, sourcePath, destPath, owner, group));
-        } else { // links and files
-            Files.copy(sourcePath, destPath, StandardCopyOption.COPY_ATTRIBUTES);
-            setPosixOwnerGroup(destPath, owner.getUidNumber(), group);
-            Files.setLastModifiedTime(destPath, FileTime.fromMillis(System.currentTimeMillis()));
+        if (destName == null) {
+            destName = source.getName();
         }
+        Path sourcePath = nodeToPath(root, source);
+        VOSURI destWithName = new VOSURI(URI.create(destDir.toString() + "/" + destName));
+        Path destPath = nodeToPath(root, destWithName);
+        log.debug("copy: " + sourcePath + " -> " + destPath);
+        TreeCopier tc = new TreeCopier(sourcePath, destPath, owner.getUidNumber(), group);
+        tc.copy();
+    }
+
+    /**
+     * Check if a write failed because a quota (or the file system) is full. CephFS and
+     * ext4 quotas fail with EDQUOT ("Disk quota exceeded"); XFS project quotas fail with
+     * ENOSPC ("No space left on device").
+     *
+     * @param ex the failure
+     * @return true if ex or one of its causes is a quota or out-of-space failure
+     */
+    public static boolean isQuotaExceeded(Throwable ex) {
+        for (Throwable t = ex; t != null; t = t.getCause()) {
+            String msg = t.getMessage();
+            if (msg != null) {
+                String lc = msg.toLowerCase();
+                if (lc.contains("quota") || lc.contains("no space left on device")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // delete a tree without following links; children before parents
+    static void deleteTree(Path path) throws IOException {
+        Files.walkFileTree(path, new SimpleFileVisitor<Path>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                Files.delete(file);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult postVisitDirectory(Path dir, IOException ex) throws IOException {
+                if (ex != null) {
+                    throw ex;
+                }
+                Files.delete(dir);
+                return FileVisitResult.CONTINUE;
+            }
+        });
     }
 
     Node pathToNode(Path p)
@@ -648,59 +725,263 @@ class NodeUtil {
         Files.delete(p);
     }
     
-    private static class CopyVisitor implements FileVisitor<Path> {
+    /**
+     * Recursive copy of a file system tree, used by copy() and by the move() fallback.
+     *
+     * <p>Rules common to both modes:
+     * <ul>
+     * <li>Symbolic links are never followed: a LinkNode is copied as a link, never as the data or
+     *     tree it points to (following links could copy data the caller cannot read, or loop).</li>
+     * <li>Errors are never skipped: the first failure stops the walk, everything created so far is
+     *     removed, and the failure is rethrown. The destination must not exist.</li>
+     * <li>Node properties (user extended attributes) are copied. Quotas (ceph.* attributes) are not:
+     *     a copy of an allocation is a plain folder inside the destination allocation.</li>
+     * <li>The size of every copied file is checked against the source.</li>
+     * </ul>
+     *
+     * <p>Preserve mode (move fallback, uid == null): the result is what rename(2) would give:
+     * owner, group, permissions (isPublic), access and default ACLs (groups, inheritPermissions),
+     * timestamps, and link targets as they are.
+     *
+     * <p>Copy mode (copyNode): every node is created the way CreateNodeAction and put() create a
+     * new node in the destination: owned by the caller and their default group, with the default
+     * permissions of put(), the current time, and the groups and public flag inherited from the
+     * destination parent if (and only if) it has inheritPermissions. A relative link is re-anchored
+     * so the copy points at the same node as the source link (a LinkNode target is a URI, it does not
+     * change when the link is copied).
+     */
+    private static class TreeCopier extends SimpleFileVisitor<Path> {
+        private static final Set<PosixFilePermission> DIR_PERMS = PosixFilePermissions.fromString("rwxrwx---");
+        private static final Set<PosixFilePermission> FILE_PERMS = PosixFilePermissions.fromString("rw-rw----");
 
-        PosixPrincipal owner;
-        Integer group;
-        Path root;
-        Path destDir;
-        Path sourceDir;
+        private final Path sourceDir;
+        private final Path destDir;
+        private final Integer uid; // null: preserve mode
+        private final Integer gid;
+        private final boolean preserve;
 
-        // TODO: alt ctor without group to preserve group during copy?
-        CopyVisitor(Path root, Path source, Path dest, PosixPrincipal owner, Integer group) {
-            this.root = root;
+        // created paths in creation order, for rollback
+        private final List<Path> created = new ArrayList<>();
+        // copy mode: permissions a new child of each destination directory inherits
+        private final Map<Path, InheritedPermissions> inheritCache = new HashMap<>();
+
+        /**
+         * @param source source node path (file, directory or link)
+         * @param dest destination path, must not exist
+         * @param uid owner of the copy, null to preserve the source owner and everything else
+         * @param gid group of the copy, ignored when uid is null
+         */
+        TreeCopier(Path source, Path dest, Integer uid, Integer gid) {
+            this.sourceDir = source;
             this.destDir = dest;
-            this.owner = owner;
-            this.group = group;
+            this.uid = uid;
+            this.gid = gid;
+            this.preserve = (uid == null);
         }
 
-        @Override
-        public FileVisitResult preVisitDirectory(Path t,
-                BasicFileAttributes bfa) throws IOException {
-            log.debug("copy: pre-visit directory: " + t);
-            if (sourceDir == null) {
-                sourceDir = t;
+        void copy() throws IOException {
+            if (Files.exists(destDir, LinkOption.NOFOLLOW_LINKS)) {
+                // checked here so that rollback can never remove something it did not create
+                throw new FileAlreadyExistsException(destDir.toString());
             }
-            Path dir = destDir.resolve(sourceDir.relativize(t));
-            log.debug("Creating: " + dir);
-            Files.createDirectories(dir);
-            NodeUtil.setPosixOwnerGroup(dir, owner.getUidNumber(), group);
-            Files.setLastModifiedTime(dir, FileTime.fromMillis(System.currentTimeMillis()));
+            try {
+                // no FOLLOW_LINKS option: links are passed to visitFile, not walked into
+                Files.walkFileTree(sourceDir, this);
+            } catch (IOException | RuntimeException ex) {
+                log.debug("copy failed: " + sourceDir + " -> " + destDir + " -- rollback " + created.size() + " path(s)");
+                rollback();
+                throw ex;
+            }
+        }
+
+        private Path target(Path p) {
+            return destDir.resolve(sourceDir.relativize(p).toString());
+        }
+
+        @Override
+        public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+            Path t = target(dir);
+            log.debug("copy: directory " + dir + " -> " + t);
+            created.add(t);
+            if (preserve) {
+                // creates an empty directory with the same mode and times
+                Files.copy(dir, t, StandardCopyOption.COPY_ATTRIBUTES, LinkOption.NOFOLLOW_LINKS);
+            } else {
+                Files.createDirectory(t, PosixFilePermissions.asFileAttribute(DIR_PERMS));
+            }
+            copyMetadata(dir, t, true);
             return FileVisitResult.CONTINUE;
         }
 
         @Override
-        public FileVisitResult visitFile(Path t, BasicFileAttributes bfa)
-                throws IOException {
-            log.debug("copy: visit file: " + t);
-            Path file = destDir.resolve(sourceDir.relativize(t));
-            log.debug("creating: " + file);
-            Files.copy(t, file);
-            NodeUtil.setPosixOwnerGroup(file, owner.getUidNumber(), group);
-            Files.setLastModifiedTime(file, FileTime.fromMillis(System.currentTimeMillis()));
+        public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+            Path t = target(file);
+            if (attrs.isSymbolicLink()) {
+                log.debug("copy: link " + file + " -> " + t);
+                created.add(t);
+                copyLink(file, t);
+                setOwner(file, t);
+                // xattrs and ACLs cannot be assigned to symlinks
+                return FileVisitResult.CONTINUE;
+            }
+            if (!attrs.isRegularFile()) {
+                // fifo, socket, device: cannot be created through the VOSpace API
+                throw new IOException("unsupported file type: " + file);
+            }
+            log.debug("copy: file " + file + " -> " + t);
+            created.add(t);
+            if (preserve) {
+                Files.copy(file, t, StandardCopyOption.COPY_ATTRIBUTES, LinkOption.NOFOLLOW_LINKS);
+            } else {
+                // create like put() does, then write the bytes into it
+                Files.createFile(t, PosixFilePermissions.asFileAttribute(FILE_PERMS));
+                try (OutputStream out = Files.newOutputStream(t)) {
+                    Files.copy(file, out);
+                }
+            }
+            long expected = attrs.size();
+            long actual = Files.size(t);
+            if (actual != expected) {
+                throw new IOException("size mismatch after copy: " + t + " expected " + expected + " found " + actual);
+            }
+            copyMetadata(file, t, false);
             return FileVisitResult.CONTINUE;
         }
 
         @Override
-        public FileVisitResult visitFileFailed(Path t, IOException ioe)
-                throws IOException {
-            return FileVisitResult.CONTINUE;
+        public FileVisitResult visitFileFailed(Path file, IOException ex) throws IOException {
+            // never skip an unreadable entry: that would silently produce an incomplete copy
+            throw ex;
         }
 
         @Override
-        public FileVisitResult postVisitDirectory(Path t, IOException ioe)
-                throws IOException {
+        public FileVisitResult postVisitDirectory(Path dir, IOException ex) throws IOException {
+            if (ex != null) {
+                throw ex;
+            }
+            if (preserve) {
+                // adding the children changed the directory times: restore them
+                Files.setLastModifiedTime(target(dir), Files.getLastModifiedTime(dir, LinkOption.NOFOLLOW_LINKS));
+            }
             return FileVisitResult.CONTINUE;
+        }
+
+        private void copyLink(Path link, Path t) throws IOException {
+            Path linkTarget = Files.readSymbolicLink(link);
+            Path newTarget = linkTarget;
+            if (!preserve && !linkTarget.isAbsolute()) {
+                // relative to the directory of the link: point at the same file from the new location
+                Path abs = link.getParent().resolve(linkTarget).normalize();
+                newTarget = t.getParent().relativize(abs);
+            }
+            log.debug("copy: link target " + linkTarget + " -> " + newTarget);
+            Files.createSymbolicLink(t, newTarget);
+        }
+
+        private void setOwner(Path src, Path t) throws IOException {
+            if (preserve) {
+                Integer u = (Integer) Files.getAttribute(src, "unix:uid", LinkOption.NOFOLLOW_LINKS);
+                Integer g = (Integer) Files.getAttribute(src, "unix:gid", LinkOption.NOFOLLOW_LINKS);
+                setPosixOwnerGroup(t, u, g);
+            } else {
+                setPosixOwnerGroup(t, uid, gid);
+            }
+        }
+
+        private void copyMetadata(Path src, Path t, boolean isDir) throws IOException {
+            setOwner(src, t);
+
+            // node properties; the user namespace never contains the ceph.* quota attributes
+            // or the system.posix_acl_* attributes
+            for (Map.Entry<String, String> me : ExtendedFileAttributes.getAttributes(src).entrySet()) {
+                ExtendedFileAttributes.setFileAttribute(t, me.getKey(), me.getValue());
+            }
+
+            if (preserve) {
+                copyACLs(src, t, isDir);
+            } else {
+                applyInheritedPermissions(t, isDir);
+            }
+        }
+
+        // preserve mode: same access ACL, and same default ACL for a directory
+        private void copyACLs(Path src, Path t, boolean isDir) throws IOException {
+            final boolean worldReadable = Files.getPosixFilePermissions(src, LinkOption.NOFOLLOW_LINKS)
+                    .contains(PosixFilePermission.OTHERS_READ);
+            AclCommandExecutor sacl = new AclCommandExecutor(src, isDir);
+            AclCommandExecutor tacl = new AclCommandExecutor(t, isDir);
+            Set<Integer> ro = sacl.getReadOnlyACL();
+            Set<Integer> rw = sacl.getReadWriteACL();
+            if (!ro.isEmpty() || !rw.isEmpty()) {
+                tacl.setACL(worldReadable, ro, rw);
+            }
+            if (isDir) {
+                Set<Integer> dro = sacl.getReadOnlyACL(true);
+                Set<Integer> drw = sacl.getReadWriteACL(true);
+                if (!dro.isEmpty() || !drw.isEmpty()) {
+                    tacl.setACL(worldReadable, dro, drw, true);
+                }
+            }
+        }
+
+        // copy mode: the inheritance rule of CreateNodeAction, written the way put() writes it
+        private void applyInheritedPermissions(Path t, boolean isDir) throws IOException {
+            InheritedPermissions ip = getInheritedPermissions(t.getParent());
+            if (!ip.inherit) {
+                // private node without group ACLs: nothing to do since the parent has no default ACL
+                return;
+            }
+            AclCommandExecutor acl = new AclCommandExecutor(t, isDir);
+            acl.setACL(ip.isPublic, ip.readOnly, ip.readWrite);
+            if (isDir) {
+                // a new container inherits inheritPermissions
+                acl.setACL(ip.isPublic, ip.readOnly, ip.readWrite, true);
+            }
+        }
+
+        private InheritedPermissions getInheritedPermissions(Path dir) throws IOException {
+            InheritedPermissions ret = inheritCache.get(dir);
+            if (ret == null) {
+                // same definition as pathToNode(): non-empty default ACL means inheritPermissions
+                AclCommandExecutor acl = new AclCommandExecutor(dir, true);
+                boolean inherit = !acl.getReadOnlyACL(true).isEmpty() || !acl.getReadWriteACL(true).isEmpty();
+                if (inherit) {
+                    boolean isPublic = Files.getPosixFilePermissions(dir, LinkOption.NOFOLLOW_LINKS)
+                            .contains(PosixFilePermission.OTHERS_READ);
+                    ret = new InheritedPermissions(true, isPublic, acl.getReadOnlyACL(), acl.getReadWriteACL());
+                } else {
+                    ret = new InheritedPermissions(false, false, Collections.emptySet(), Collections.emptySet());
+                }
+                inheritCache.put(dir, ret);
+            }
+            return ret;
+        }
+
+        // remove created paths, newest first so children go before their parents
+        private void rollback() {
+            for (int i = created.size() - 1; i >= 0; i--) {
+                Path p = created.get(i);
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ex) {
+                    log.warn("copy rollback: failed to remove " + p + ": " + ex);
+                }
+            }
+        }
+    }
+
+    // permissions that a new child of a directory inherits
+    private static class InheritedPermissions {
+        final boolean inherit;
+        final boolean isPublic;
+        final Set<Integer> readOnly;
+        final Set<Integer> readWrite;
+
+        InheritedPermissions(boolean inherit, boolean isPublic, Set<Integer> readOnly, Set<Integer> readWrite) {
+            this.inherit = inherit;
+            this.isPublic = isPublic;
+            this.readOnly = readOnly;
+            this.readWrite = readWrite;
         }
     }
 

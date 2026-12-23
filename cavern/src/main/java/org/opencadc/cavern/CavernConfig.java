@@ -95,6 +95,7 @@ import org.apache.log4j.Logger;
 import org.opencadc.cavern.nodes.NoQuotaPlugin;
 import org.opencadc.cavern.nodes.QuotaPlugin;
 import org.opencadc.gms.GroupURI;
+import org.opencadc.vospace.server.transfers.ThirdPartyTransferPolicy;
 
 public class CavernConfig {
 
@@ -123,10 +124,15 @@ public class CavernConfig {
     public static final String DEFAULT_QUOTA_GB = CAVERN_KEY + ".defaultQuotaGB";
 
     public static final String QUOTA_PLUGIN_IMPLEMENTATION = QuotaPlugin.class.getName();
+
+    // Allowed remote URL prefixes for third-party transfers (pullToVoSpace, pushFromVoSpace).
+    // Multi-valued; if not set, third-party transfers are disabled.
+    public static final String THIRD_PARTY_ALLOWED_URL = CAVERN_KEY + ".thirdParty.allowedURL";
     
     private final URI resourceID;
     private final List<String> allocationParents = new ArrayList<>();
     private final Set<GroupURI> selfAllocateGroups = new TreeSet<>();
+    private final ThirdPartyTransferPolicy thirdPartyTransferPolicy;
 
     // Configuration for Permissions API Client
     private final PermissionsClientConfig permissionsClientConfig;
@@ -173,6 +179,7 @@ public class CavernConfig {
         checkProperty(mvp, sb, ALLOCATION_PARENT, false);
         checkProperty(mvp, sb, SELF_ALLOCATE, false);
         checkProperty(mvp, sb, QUOTA_PLUGIN_IMPLEMENTATION, false);
+        checkProperty(mvp, sb, THIRD_PARTY_ALLOWED_URL, false);
 
         if (!resourceProp || !baseDirProp || !subPathProp || !rootOwnerProp) {
             throw new InvalidConfigException(sb.toString());
@@ -215,6 +222,19 @@ public class CavernConfig {
             }
         }
 
+        List<String> allowedURLs = mvp.getProperty(THIRD_PARTY_ALLOWED_URL);
+        if (allowedURLs.isEmpty()) {
+            this.thirdPartyTransferPolicy = null;
+            log.info(THIRD_PARTY_ALLOWED_URL + " not set: third-party transfers disabled");
+        } else {
+            try {
+                this.thirdPartyTransferPolicy = new ThirdPartyTransferPolicy(allowedURLs);
+                log.info(THIRD_PARTY_ALLOWED_URL + " = " + allowedURLs);
+            } catch (IllegalArgumentException ex) {
+                throw new InvalidConfigException(THIRD_PARTY_ALLOWED_URL + " invalid: " + ex.getMessage());
+            }
+        }
+
         final String configuredDefaultQuotaGB = mvp.getFirstPropertyValue(CavernConfig.DEFAULT_QUOTA_GB);
         if (configuredDefaultQuotaGB != null) {
             try {
@@ -245,6 +265,15 @@ public class CavernConfig {
 
     public Set<GroupURI> getSelfAllocateGroups() {
         return selfAllocateGroups;
+    }
+
+    /**
+     * Policy for third-party transfers (pullToVoSpace, pushFromVoSpace).
+     *
+     * @return the policy, or null if third-party transfers are disabled
+     */
+    public ThirdPartyTransferPolicy getThirdPartyTransferPolicy() {
+        return thirdPartyTransferPolicy;
     }
 
     /**

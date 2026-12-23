@@ -97,6 +97,9 @@ org.opencadc.cavern.filesystem.rootOwner = {username}
 
 # (optional) base directory exposed for sshfs mounts
 #org.opencadc.cavern.sshfs.serverBase = {server}[:{port}]:{path}
+
+# (optional, multi-valued) remote URL prefixes allowed in third-party transfers (NEW in 0.12.0)
+#org.opencadc.cavern.thirdParty.allowedURL = https://{host}[:{port}]/{path prefix}
 ```
 
 The _resourceID_ is the resourceID of _this_ `cavern` service.
@@ -141,6 +144,20 @@ assumes no quota support and users can fill underlying storage in an uncontrolle
 
 The _org.opencadc.cavern.defaultQuotaGB_ property is the default quota in GB for new allocations. This is only used if
 no quota was specified when creating the allocation.
+
+The optional _org.opencadc.cavern.thirdParty.allowedURL_ property enables the server-side (third-party) transfer
+directions `pullToVoSpace` and `pushFromVoSpace`: the client gives `cavern` a remote URL and `cavern` itself reads the
+data from it into a node, or writes a node to it. Because `cavern` opens a connection to a URL chosen by the caller,
+only URLs that match one of the configured prefixes are used (same scheme, host and port, and a path that starts with
+the prefix path on a `/` boundary); redirects are followed only to allowed URLs. If the property is not set, these
+directions are not supported. The remote URL must be pre-authorized (e.g. a `cavern` preauth URL or a pre-signed object
+store URL): the caller's credentials are never forwarded. Example, to allow transfers with another `cavern` instance:
+```
+org.opencadc.cavern.thirdParty.allowedURL = https://other-site.example.net/cavern/files
+```
+The local side of the transfer goes through the `files` endpoint of the service (resolved via the registry) with a
+preauth URL (signed with the preauth keys that `cavern` generates at startup), so the service must be able to reach its
+own public `files` URL.
 
 The `cavern` service must be able to resolve the root owner username to a POSIX uid and gid pair during startup. If
 the configured IdentityManager does not support privileged access to user info, the correct values must be configured 

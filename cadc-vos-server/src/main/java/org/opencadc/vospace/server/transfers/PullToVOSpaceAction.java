@@ -71,21 +71,74 @@ package org.opencadc.vospace.server.transfers;
 
 import ca.nrc.cadc.uws.Job;
 import ca.nrc.cadc.uws.server.JobUpdater;
+import java.net.URI;
+import java.net.URL;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import org.apache.log4j.Logger;
+import org.opencadc.vospace.DataNode;
+import org.opencadc.vospace.VOS;
+import org.opencadc.vospace.VOSURI;
+import org.opencadc.vospace.server.LocalServiceURI;
 import org.opencadc.vospace.server.NodePersistence;
+import org.opencadc.vospace.server.PathResolver;
 import org.opencadc.vospace.transfer.Direction;
 import org.opencadc.vospace.transfer.Transfer;
 
 /**
+ * pullToVoSpace: the service reads the data from a remote endpoint supplied by the
+ * client and writes it into the target DataNode (VOSpace 2.1 section 6.4.2). The
+ * target DataNode is created if it does not exist, as in pushToVoSpace.
+ *
+ * <p>See ThirdPartyTransferAction for the security model and the job result.
  *
  * @author pdowler
  */
-public class PullToVOSpaceAction extends VOSpaceTransfer {
+public class PullToVOSpaceAction extends ThirdPartyTransferAction {
+    private static final Logger log = Logger.getLogger(PullToVOSpaceAction.class);
+
+    private static final Set<URI> REMOTE_PROTOCOLS = new HashSet<>(
+            Arrays.asList(VOS.PROTOCOL_HTTPS_GET, VOS.PROTOCOL_HTTP_GET));
 
     public PullToVOSpaceAction(NodePersistence per, JobUpdater ju, Job job, Transfer transfer) {
         super(per, ju, job, transfer);
     }
 
-    public void doAction() throws Exception {
-        throw new UnsupportedOperationException(Direction.pullToVoSpaceValue + " not implemented");
+    @Override
+    protected Set<URI> getRemoteProtocols() {
+        return REMOTE_PROTOCOLS;
+    }
+
+    @Override
+    protected VOSURI doTransfer(VOSURI target, List<URL> remoteEndpoints) throws Exception {
+        // remember if the node exists so a node created here can be removed if every attempt fails
+        PathResolver pr = new PathResolver(nodePersistence, authorizer);
+        PathResolver.ResolvedNode rn = pr.getTargetNode(target.getPath());
+        final boolean created = (rn != null && rn.node == null);
+
+        // same create-or-reuse rules and permission checks as pushToVoSpace
+        DataNode dn = PushToVOSpaceNegotiation.ensureAndGetDataNode(target, nodePersistence, authorizer);
+        LocalServiceURI loc = new LocalServiceURI(nodePersistence.getResourceID());
+        VOSURI dataNode = loc.getURI(dn);
+        try {
+            // content length is not known until the remote GET: the files endpoint enforces the exact limit
+            checkQuota(dn, null);
+
+            URL put = getLocalEndpoint(dataNode, Direction.pushToVoSpace, VOS.PROTOCOL_HTTPS_PUT, VOS.PROTOCOL_HTTP_PUT);
+            tryEach(remoteEndpoints, remote -> copyBytes(remote, policy, put, null));
+            return dataNode;
+        } catch (Exception ex) {
+            if (created) {
+                // do not leave an empty node behind for a pull that never wrote anything
+                try {
+                    nodePersistence.delete(dn);
+                } catch (Exception cleanup) {
+                    log.warn("failed to remove node created for failed pullToVoSpace: " + dataNode.getPath(), cleanup);
+                }
+            }
+            throw ex;
+        }
     }
 }
