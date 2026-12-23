@@ -84,6 +84,7 @@ import ca.nrc.cadc.uws.ExecutionPhase;
 import ca.nrc.cadc.uws.Job;
 import ca.nrc.cadc.uws.JobReader;
 import ca.nrc.cadc.uws.Result;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -92,6 +93,7 @@ import java.io.StringWriter;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.List;
@@ -123,6 +125,8 @@ public class TransferTest extends VOSTest {
     protected final URL transferServiceURL;
     protected Subject altSubject;
     protected GroupURI altGroup;
+    protected boolean testCopy = false;
+    protected boolean testThirdPartyTransfer = false;
 
     protected TransferTest(URI resourceID, File testCert) {
         super(resourceID, testCert);
@@ -379,6 +383,24 @@ public class TransferTest extends VOSTest {
         }
     }
 
+    /**
+     * Enable asyncCopyTest. copyNode (internal transfer with keepBytes=true) is optional
+     * so the test is disabled by default.
+     */
+    protected void enableTestCopy() {
+        this.testCopy = true;
+    }
+
+    /**
+     * Enable asyncThirdPartyTransferTest. pullToVoSpace and pushFromVoSpace are optional and
+     * need a service configured to allow its own files endpoint as a remote endpoint (the test
+     * moves data between two nodes of the same service through pre-authorized URLs), so the
+     * test is disabled by default.
+     */
+    protected void enableTestThirdPartyTransfer() {
+        this.testThirdPartyTransfer = true;
+    }
+
     @Test
     public void asyncMoveTest() {
         try {
@@ -538,6 +560,162 @@ public class TransferTest extends VOSTest {
         delete(subDirURL);
         delete(dirURL);
         delete(nodeURL);
+    }
+
+    @Test
+    public void asyncCopyTest() throws Exception {
+        Assume.assumeTrue("asyncCopyTest not enabled, skipping", testCopy);
+
+        // copy-source/ {copy-child-container/, copy-child-data}  ->  copy-destination/
+        String sourceName = "copy-source-node";
+        String destinationName = "copy-destination-node";
+        String childContainerName = "copy-child-container";
+        String childDataName = "copy-child-data";
+        final URL sourceURL = getNodeURL(nodesServiceURL, sourceName);
+        final URL destinationURL = getNodeURL(nodesServiceURL, destinationName);
+        final VOSURI sourceURI = getVOSURI(sourceName);
+        final VOSURI destinationURI = getVOSURI(destinationName);
+        final VOSURI childContainerURI = getVOSURI(sourceName + "/" + childContainerName);
+        final VOSURI childDataURI = getVOSURI(sourceName + "/" + childDataName);
+        final byte[] data = "copyNode test data\n".getBytes(StandardCharsets.UTF_8);
+
+        // cleanup: copies first, then sources
+        for (String p : new String[] {
+            destinationName + "/" + sourceName + "/" + childContainerName,
+            destinationName + "/" + sourceName + "/" + childDataName,
+            destinationName + "/" + sourceName,
+            destinationName,
+            sourceName + "/" + childContainerName,
+            sourceName + "/" + childDataName,
+            sourceName}) {
+            delete(getNodeURL(nodesServiceURL, p), false);
+        }
+
+        put(sourceURL, sourceURI, new ContainerNode(sourceName));
+        put(destinationURL, destinationURI, new ContainerNode(destinationName));
+        put(getNodeURL(nodesServiceURL, sourceName + "/" + childContainerName), childContainerURI,
+            new ContainerNode(childContainerName));
+        upload(childDataURI, data);
+
+        // copy the container into the destination container
+        Job job = runCopy(sourceURI, destinationURI);
+        Assert.assertEquals(ExecutionPhase.COMPLETED, job.getExecutionPhase());
+        Assert.assertEquals(1, job.getResultsList().size());
+        Assert.assertEquals(getVOSURI(destinationName + "/" + sourceName).getURI(), job.getResultsList().get(0).getURI());
+
+        // the source is still there
+        NodeReader.NodeReaderResult result = get(sourceURL, 200, XML_CONTENT_TYPE);
+        Assert.assertEquals("source children", 2, ((ContainerNode) result.node).getNodes().size());
+
+        // the copy has the same children and the same bytes
+        result = get(getNodeURL(nodesServiceURL, destinationName + "/" + sourceName), 200, XML_CONTENT_TYPE);
+        ContainerNode copy = (ContainerNode) result.node;
+        Assert.assertEquals("copy children", 2, copy.getNodes().size());
+        Assert.assertArrayEquals(data, download(getVOSURI(destinationName + "/" + sourceName + "/" + childDataName)));
+
+        // copy again: the destination now exists
+        job = runCopy(sourceURI, destinationURI);
+        Assert.assertEquals(ExecutionPhase.ERROR, job.getExecutionPhase());
+        log.info("expected: " + job.getErrorSummary().getSummaryMessage());
+
+        // copy a container into its own descendant
+        job = runCopy(sourceURI, childContainerURI);
+        Assert.assertEquals(ExecutionPhase.ERROR, job.getExecutionPhase());
+        Assert.assertTrue(job.getErrorSummary().getSummaryMessage(),
+            job.getErrorSummary().getSummaryMessage().contains("Cannot copy container node into its descendants"));
+
+        // copy a data node with a new name
+        VOSURI renamedURI = getVOSURI(destinationName + "/" + childDataName + "-renamed");
+        delete(getNodeURL(nodesServiceURL, destinationName + "/" + childDataName + "-renamed"), false);
+        job = runCopy(childDataURI, renamedURI);
+        Assert.assertEquals(ExecutionPhase.COMPLETED, job.getExecutionPhase());
+        Assert.assertArrayEquals(data, download(renamedURI));
+
+        delete(getNodeURL(nodesServiceURL, destinationName + "/" + childDataName + "-renamed"));
+        delete(getNodeURL(nodesServiceURL, destinationName + "/" + sourceName + "/" + childContainerName));
+        delete(getNodeURL(nodesServiceURL, destinationName + "/" + sourceName + "/" + childDataName));
+        delete(getNodeURL(nodesServiceURL, destinationName + "/" + sourceName));
+        delete(destinationURL);
+        delete(getNodeURL(nodesServiceURL, sourceName + "/" + childContainerName));
+        delete(getNodeURL(nodesServiceURL, sourceName + "/" + childDataName));
+        delete(sourceURL);
+    }
+
+    @Test
+    public void asyncThirdPartyTransferTest() throws Exception {
+        Assume.assumeTrue("asyncThirdPartyTransferTest not enabled, skipping", testThirdPartyTransfer);
+
+        String sourceName = "third-party-source";
+        String pulledName = "third-party-pulled";
+        String pushedName = "third-party-pushed";
+        final VOSURI sourceURI = getVOSURI(sourceName);
+        final VOSURI pulledURI = getVOSURI(pulledName);
+        final VOSURI pushedURI = getVOSURI(pushedName);
+        for (String p : new String[] {sourceName, pulledName, pushedName}) {
+            delete(getNodeURL(nodesServiceURL, p), false);
+        }
+        final byte[] data = "third-party transfer test data\n".getBytes(StandardCharsets.UTF_8);
+        upload(sourceURI, data);
+
+        // pullToVoSpace: the service reads a pre-authorized URL of the source and creates pulledName
+        URL sourceGetURL = getPreauthURL(sourceURI, Direction.pullFromVoSpace, VOS.PROTOCOL_HTTPS_GET);
+        Transfer pullTo = new Transfer(pulledURI.getURI(), Direction.pullToVoSpace);
+        pullTo.version = VOS.VOSPACE_21;
+        pullTo.getProtocols().add(new Protocol(VOS.PROTOCOL_HTTPS_GET, sourceGetURL.toExternalForm(), null));
+        Job job = runAsyncTransfer(pullTo);
+        Assert.assertEquals(ExecutionPhase.COMPLETED, job.getExecutionPhase());
+        Assert.assertEquals(pulledURI.getURI(), job.getResultsList().get(0).getURI());
+        Assert.assertArrayEquals(data, download(pulledURI));
+
+        // pushFromVoSpace: the service writes the source to a pre-authorized URL of pushedName
+        URL pushedPutURL = getPreauthURL(pushedURI, Direction.pushToVoSpace, VOS.PROTOCOL_HTTPS_PUT);
+        Transfer pushFrom = new Transfer(sourceURI.getURI(), Direction.pushFromVoSpace);
+        pushFrom.version = VOS.VOSPACE_21;
+        pushFrom.getProtocols().add(new Protocol(VOS.PROTOCOL_HTTPS_PUT, pushedPutURL.toExternalForm(), null));
+        job = runAsyncTransfer(pushFrom);
+        Assert.assertEquals(ExecutionPhase.COMPLETED, job.getExecutionPhase());
+        Assert.assertArrayEquals(data, download(pushedURI));
+
+        // a remote endpoint outside the service allow-list is refused
+        Transfer denied = new Transfer(getVOSURI(pulledName + "-denied").getURI(), Direction.pullToVoSpace);
+        denied.version = VOS.VOSPACE_21;
+        denied.getProtocols().add(new Protocol(VOS.PROTOCOL_HTTPS_GET, "https://not-allowed.example.net/data", null));
+        job = runAsyncTransfer(denied);
+        Assert.assertEquals(ExecutionPhase.ERROR, job.getExecutionPhase());
+        log.info("expected: " + job.getErrorSummary().getSummaryMessage());
+        get(getNodeURL(nodesServiceURL, pulledName + "-denied"), 404, TEXT_CONTENT_TYPE); // node not created
+
+        for (String p : new String[] {sourceName, pulledName, pushedName}) {
+            delete(getNodeURL(nodesServiceURL, p));
+        }
+    }
+
+    // negotiate a pre-authorized (anon) URL for a data node
+    private URL getPreauthURL(VOSURI nodeURI, Direction direction, URI protocol) throws Exception {
+        Transfer t = new Transfer(nodeURI.getURI(), direction);
+        t.version = VOS.VOSPACE_21;
+        t.getProtocols().add(new Protocol(protocol)); // anon: pre-authorized URL
+        Transfer details = doTransfer(t);
+        Assert.assertFalse("expected a pre-authorized " + direction.getValue() + " URL", details.getProtocols().isEmpty());
+        return new URL(details.getProtocols().get(0).getEndpoint());
+    }
+
+    // write the bytes of a data node (created if necessary)
+    private void upload(VOSURI nodeURI, byte[] data) throws Exception {
+        URL putURL = getPreauthURL(nodeURI, Direction.pushToVoSpace, VOS.PROTOCOL_HTTPS_PUT);
+        HttpUpload put = new HttpUpload(new ByteArrayInputStream(data), putURL);
+        Subject.doAs(authSubject, new RunnableAction(put));
+        Assert.assertNull("upload: " + put.getThrowable(), put.getThrowable());
+    }
+
+    // read the bytes of a data node
+    private byte[] download(VOSURI nodeURI) throws Exception {
+        URL getURL = getPreauthURL(nodeURI, Direction.pullFromVoSpace, VOS.PROTOCOL_HTTPS_GET);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        HttpGet get = new HttpGet(getURL, out);
+        Subject.doAs(authSubject, new RunnableAction(get));
+        Assert.assertNull("download: " + get.getThrowable(), get.getThrowable());
+        return out.toByteArray();
     }
 
     /**
@@ -706,11 +884,30 @@ public class TransferTest extends VOSTest {
     }
 
     private Job runMove(VOSURI sourceNodeURI, VOSURI destinationNodeURI) throws Exception {
+        return runInternalTransfer(sourceNodeURI, destinationNodeURI, false);
+    }
+
+    private Job runCopy(VOSURI sourceNodeURI, VOSURI destinationNodeURI) throws Exception {
+        return runInternalTransfer(sourceNodeURI, destinationNodeURI, true);
+    }
+
+    // move (keepBytes=false) or copy (keepBytes=true)
+    private Job runInternalTransfer(VOSURI sourceNodeURI, VOSURI destinationNodeURI, boolean keepBytes) throws Exception {
         // Create a Transfer
-        Transfer transfer = new Transfer(sourceNodeURI.getURI(), destinationNodeURI.getURI(), false);
+        Transfer transfer = new Transfer(sourceNodeURI.getURI(), destinationNodeURI.getURI(), keepBytes);
         transfer.getProtocols().add(new Protocol(VOS.PROTOCOL_HTTP_GET));
         transfer.getProtocols().add(new Protocol(VOS.PROTOCOL_HTTPS_GET));
+        return runAsyncTransfer(transfer);
+    }
 
+    /**
+     * Create, run, and wait for an async transfer job.
+     *
+     * @param transfer the transfer to execute
+     * @return the final job (COMPLETED or ERROR), or the last job state after 60 sec
+     * @throws Exception if the job could not be created or read
+     */
+    protected Job runAsyncTransfer(Transfer transfer) throws Exception {
         // Write the Transfer document
         TransferWriter transferWriter = new TransferWriter();
         StringWriter sw = new StringWriter();
