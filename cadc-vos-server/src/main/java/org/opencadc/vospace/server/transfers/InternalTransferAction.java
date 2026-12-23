@@ -71,6 +71,7 @@ package org.opencadc.vospace.server.transfers;
 
 import ca.nrc.cadc.auth.AuthenticationUtil;
 import ca.nrc.cadc.io.ResourceIterator;
+import ca.nrc.cadc.util.StringUtil;
 import ca.nrc.cadc.uws.ExecutionPhase;
 import ca.nrc.cadc.uws.Job;
 import ca.nrc.cadc.uws.Result;
@@ -84,6 +85,7 @@ import org.apache.log4j.Logger;
 import org.opencadc.vospace.ContainerNode;
 import org.opencadc.vospace.DataNode;
 import org.opencadc.vospace.Node;
+import org.opencadc.vospace.VOS;
 import org.opencadc.vospace.VOSURI;
 import org.opencadc.vospace.server.LocalServiceURI;
 import org.opencadc.vospace.server.NodeFault;
@@ -95,6 +97,14 @@ import org.opencadc.vospace.transfer.Transfer;
 
 /**
  * Internal transfer is a move or copy of a node within the vospace.
+ *
+ * <p>Move (keepBytes=false) requires write permission on the parent of the source
+ * (the source is removed from it) and on the destination container.
+ *
+ * <p>Copy (keepBytes=true, VOSpace 2.1 copyNode) requires read permission on every
+ * node in the source tree (a container is copied recursively) and write permission on
+ * the destination container; the source parent is not modified so no write permission
+ * on it is needed. The copy is delegated to NodePersistence.copy().
  *
  * @author pdowler
  */
@@ -133,11 +143,10 @@ public class InternalTransferAction extends VOSpaceTransfer {
             // move or copy?
             VOSURI srcURI = new VOSURI(transfer.getTargets().get(0));
             VOSURI destURI = new VOSURI(transfer.getDirection().getValue());
-            if (transfer.isKeepBytes()) {
-                throw new UnsupportedOperationException("copyNode is not implemented");
-            }
+            final boolean copy = transfer.isKeepBytes();
+            final String op = (copy ? "copy" : "move");
 
-            log.debug("checking move permissions: " + srcURI + " -> " + destURI);
+            log.debug("checking " + op + " permissions: " + srcURI + " -> " + destURI);
 
             // resolve the links to containers in the path so we get the actual node
             PathResolver res = new PathResolver(nodePersistence, authorizer);
@@ -179,22 +188,28 @@ public class InternalTransferAction extends VOSpaceTransfer {
                 destName = srcURI.getName();
             }
 
-            // prevent moves from directory to its sub-directories
+            // prevent moves (and copies) from directory to its sub-directories: a copy into
+            // its own descendants would never terminate
             if (srcNode instanceof ContainerNode) {
                 String srcPath = Utils.getPath(srcNode);
                 String destPath = Utils.getPath(destContainer);
-                if (destPath.contains(srcPath)) {
+                if (isSameOrDescendant(srcPath, destPath)) {
                     throw NodeFault.InvalidArgument.getStatus(
-                            "Cannot move container node into its descendants: source "
+                            "Cannot " + op + " container node into its descendants: source "
                                     + "path " + srcPath + " in resolved path " + destPath);
                 }
             }
-            log.debug("Resolved move dest: " + destContainer + " move name: " + destName);
+            log.debug("Resolved " + op + " dest: " + destContainer + " " + op + " name: " + destName);
             
             Subject caller = AuthenticationUtil.getCurrentSubject();
-            // check permission to remove src from its current parent
-            if (!authorizer.hasSingleNodeWritePermission(srcNode.parent, caller)) {
-                throw NodeFault.PermissionDenied.getStatus(loc.getURI(srcNode).getPath());
+            if (copy) {
+                // check permission to read the whole source tree
+                checkRecursiveReadPermission(srcNode, caller, loc);
+            } else {
+                // check permission to remove src from its current parent
+                if (!authorizer.hasSingleNodeWritePermission(srcNode.parent, caller)) {
+                    throw NodeFault.PermissionDenied.getStatus(loc.getURI(srcNode).getPath());
+                }
             }
 
             log.debug("src permissions OK: " + srcURI + " -> " + destURI);
@@ -212,9 +227,19 @@ public class InternalTransferAction extends VOSpaceTransfer {
                 throw NodeFault.DuplicateNode.getStatus("destination is an existing DataNode: " + loc.getURI(dn).getPath());
             }
             
-            // perform the move
-            log.debug("performing move: " + srcNode + " -> " + destContainer + "/" + destName);
-            nodePersistence.move(srcNode, destContainer, destName);
+            if (copy) {
+                // fail early if the copy obviously does not fit; the persistence layer
+                // enforces the exact limit while writing
+                DataNode probe = new DataNode(destName);
+                probe.parent = destContainer;
+                checkQuota(probe, getContentLength(srcNode));
+
+                log.debug("performing copy: " + srcNode + " -> " + destContainer + "/" + destName);
+                nodePersistence.copy(srcNode, destContainer, destName);
+            } else {
+                log.debug("performing move: " + srcNode + " -> " + destContainer + "/" + destName);
+                nodePersistence.move(srcNode, destContainer, destName);
+            }
 
             // final job state
             List<Result> resultsList = new ArrayList<>();
@@ -231,6 +256,61 @@ public class InternalTransferAction extends VOSpaceTransfer {
             log.debug(job.getID() + ": EXECUTING -> COMPLETED [OK]");
         } finally {
             // TODO? 
+        }
+    }
+
+    /**
+     * Check if a path is the same as, or a descendant of, another path. Paths are
+     * compared on path segment boundaries so /a/bc is not a descendant of /a/b.
+     *
+     * @param ancestor the possible ancestor path
+     * @param path the path to check
+     * @return true if path equals ancestor or is below it
+     */
+    static boolean isSameOrDescendant(String ancestor, String path) {
+        if (path.equals(ancestor)) {
+            return true;
+        }
+        String prefix = (ancestor.endsWith("/") ? ancestor : ancestor + "/");
+        return path.startsWith(prefix);
+    }
+
+    // content length property of a node, null if unknown (containers usually do not have one)
+    private static Long getContentLength(Node node) {
+        String len = node.getPropertyValue(VOS.PROPERTY_URI_CONTENTLENGTH);
+        if (StringUtil.hasText(len)) {
+            try {
+                return Long.valueOf(len);
+            } catch (NumberFormatException ex) {
+                log.debug("invalid content length: " + len);
+            }
+        }
+        return null;
+    }
+
+    // check read permission on a node and, for a container, all of its descendants;
+    // links are checked but not followed (a copy copies the LinkNode, not its target)
+    private void checkRecursiveReadPermission(Node node, Subject subject, LocalServiceURI loc) throws Exception {
+        if (!authorizer.hasSingleNodeReadPermission(node, subject)) {
+            throw NodeFault.PermissionDenied.getStatus(loc.getURI(node).getPath());
+        }
+        if (node instanceof ContainerNode) {
+            // collect child containers for later
+            List<ContainerNode> childContainers = new ArrayList<>();
+            try (ResourceIterator<Node> iter = nodePersistence.iterator((ContainerNode) node, null, null)) {
+                while (iter.hasNext()) {
+                    Node n = iter.next();
+                    if (n instanceof ContainerNode) {
+                        childContainers.add((ContainerNode) n);
+                    } else if (!authorizer.hasSingleNodeReadPermission(n, subject)) {
+                        throw NodeFault.PermissionDenied.getStatus(loc.getURI(n).getPath());
+                    }
+                }
+            }
+            // now recurse so we only have one open iterator at a time
+            for (ContainerNode cn : childContainers) {
+                checkRecursiveReadPermission(cn, subject, loc);
+            }
         }
     }
 

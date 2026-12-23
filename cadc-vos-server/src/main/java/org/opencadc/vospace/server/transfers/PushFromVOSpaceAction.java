@@ -69,23 +69,70 @@
 
 package org.opencadc.vospace.server.transfers;
 
+import ca.nrc.cadc.auth.AuthenticationUtil;
 import ca.nrc.cadc.uws.Job;
 import ca.nrc.cadc.uws.server.JobUpdater;
+import java.net.URI;
+import java.net.URL;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import javax.security.auth.Subject;
+import org.opencadc.vospace.DataNode;
+import org.opencadc.vospace.Node;
+import org.opencadc.vospace.VOS;
+import org.opencadc.vospace.VOSURI;
+import org.opencadc.vospace.server.LocalServiceURI;
+import org.opencadc.vospace.server.NodeFault;
 import org.opencadc.vospace.server.NodePersistence;
+import org.opencadc.vospace.server.PathResolver;
 import org.opencadc.vospace.transfer.Direction;
 import org.opencadc.vospace.transfer.Transfer;
 
 /**
+ * pushFromVoSpace: the service reads the target DataNode and writes it to a remote
+ * endpoint supplied by the client (VOSpace 2.1 section 6.4.4). The target node is
+ * not modified.
+ *
+ * <p>See ThirdPartyTransferAction for the security model and the job result.
  *
  * @author pdowler
  */
-public class PushFromVOSpaceAction extends VOSpaceTransfer {
+public class PushFromVOSpaceAction extends ThirdPartyTransferAction {
+
+    private static final Set<URI> REMOTE_PROTOCOLS = new HashSet<>(
+            Arrays.asList(VOS.PROTOCOL_HTTPS_PUT, VOS.PROTOCOL_HTTP_PUT));
 
     public PushFromVOSpaceAction(NodePersistence per, JobUpdater ju, Job job, Transfer transfer) {
         super(per, ju, job, transfer);
     }
 
-    public void doAction() throws Exception {
-        throw new UnsupportedOperationException(Direction.pushFromVoSpaceValue + " not implemented");
+    @Override
+    protected Set<URI> getRemoteProtocols() {
+        return REMOTE_PROTOCOLS;
+    }
+
+    @Override
+    protected VOSURI doTransfer(VOSURI target, List<URL> remoteEndpoints) throws Exception {
+        // resolve links: the data that is sent is the data of the link target
+        PathResolver pr = new PathResolver(nodePersistence, authorizer);
+        Node node = pr.getNode(target.getPath(), true);
+        if (node == null) {
+            throw NodeFault.NodeNotFound.getStatus(target.getPath());
+        }
+        if (!(node instanceof DataNode)) {
+            throw NodeFault.InvalidArgument.getStatus("pushFromVoSpace target is not a DataNode: " + target.getPath());
+        }
+        Subject caller = AuthenticationUtil.getCurrentSubject();
+        if (!authorizer.hasSingleNodeReadPermission(node, caller)) {
+            throw NodeFault.PermissionDenied.getStatus(target.getPath());
+        }
+
+        LocalServiceURI loc = new LocalServiceURI(nodePersistence.getResourceID());
+        VOSURI dataNode = loc.getURI(node);
+        URL get = getLocalEndpoint(dataNode, Direction.pullFromVoSpace, VOS.PROTOCOL_HTTPS_GET, VOS.PROTOCOL_HTTP_GET);
+        tryEach(remoteEndpoints, remote -> copyBytes(get, null, remote, policy));
+        return dataNode;
     }
 }

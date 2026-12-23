@@ -69,6 +69,7 @@
 
 package org.opencadc.vospace.server;
 
+import ca.nrc.cadc.io.ByteLimitExceededException;
 import ca.nrc.cadc.io.ResourceIterator;
 import ca.nrc.cadc.net.TransientException;
 import java.net.URI;
@@ -76,6 +77,7 @@ import java.util.Set;
 import org.opencadc.vospace.ContainerNode;
 import org.opencadc.vospace.Node;
 import org.opencadc.vospace.NodeNotSupportedException;
+import org.opencadc.vospace.server.transfers.ThirdPartyTransferPolicy;
 import org.opencadc.vospace.server.transfers.TransferGenerator;
 
 /**
@@ -188,7 +190,46 @@ public interface NodePersistence {
      * @param newName optional new node name (rename)
      */
     void move(Node node, ContainerNode dest, String newName);
-    
+
+    /**
+     * Copy a node to a new container (parent). If the node is a ContainerNode, the copy
+     * is a deep recursive copy of the whole tree (VOSpace 2.1 copyNode). The copied nodes are
+     * owned by the caller and are created as if they had been newly created in the destination
+     * container. The source node is never modified.
+     *
+     * <p>The caller (InternalTransferAction) is responsible for checking that the caller can
+     * read every node in the source tree and write to the destination container, that the
+     * destination does not already exist, and that the destination is not inside the source.
+     * Implementations should leave no partial copy behind when the copy fails.
+     *
+     * <p>The default implementation throws UnsupportedOperationException so that existing
+     * implementations keep their current behaviour (copyNode not supported).
+     *
+     * @param node the node to copy
+     * @param dest the destination container
+     * @param newName optional new node name for the copy (null: keep the source name)
+     * @throws ByteLimitExceededException if the copy does not fit in the destination quota
+     * @throws TransientException if the storage is temporarily unavailable
+     */
+    default void copy(Node node, ContainerNode dest, String newName)
+            throws ByteLimitExceededException, TransientException {
+        throw new UnsupportedOperationException("copyNode is not implemented");
+    }
+
+    /**
+     * Get the policy that controls server-side (third-party) transfers: pullToVoSpace and
+     * pushFromVoSpace. Those directions make the service open HTTP connections to URLs
+     * supplied by the caller, so they are only enabled when the implementation returns
+     * a policy that lists the remote endpoints it allows.
+     *
+     * <p>The default implementation returns null: third-party transfers are not supported.
+     *
+     * @return the configured policy, or null if third-party transfers are disabled
+     */
+    default ThirdPartyTransferPolicy getThirdPartyTransferPolicy() {
+        return null;
+    }
+
     /**
      * Delete the specified node.
      *
