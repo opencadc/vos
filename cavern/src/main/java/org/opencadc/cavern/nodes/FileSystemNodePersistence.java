@@ -69,6 +69,7 @@ package org.opencadc.cavern.nodes;
 
 import ca.nrc.cadc.auth.AuthenticationUtil;
 import ca.nrc.cadc.auth.PosixPrincipal;
+import ca.nrc.cadc.io.ByteLimitExceededException;
 import ca.nrc.cadc.io.ResourceIterator;
 import ca.nrc.cadc.net.TransientException;
 import ca.nrc.cadc.reg.Standards;
@@ -105,6 +106,7 @@ import org.opencadc.vospace.server.NodePersistence;
 import org.opencadc.vospace.server.PathResolver;
 import org.opencadc.vospace.server.Views;
 import org.opencadc.vospace.server.auth.VOSpaceAuthorizer;
+import org.opencadc.vospace.server.transfers.ThirdPartyTransferPolicy;
 import org.opencadc.vospace.server.transfers.TransferGenerator;
 
 /**
@@ -299,6 +301,12 @@ public class FileSystemNodePersistence implements NodePersistence {
     @Override
     public TransferGenerator getTransferGenerator() {
         return new CavernURLGenerator(this);
+    }
+
+    @Override
+    public ThirdPartyTransferPolicy getThirdPartyTransferPolicy() {
+        // null (disabled) unless org.opencadc.cavern.thirdParty.allowedURL is configured
+        return config.getThirdPartyTransferPolicy();
     }
 
     @Override
@@ -510,6 +518,35 @@ public class FileSystemNodePersistence implements NodePersistence {
         }
     }
     
+    @Override
+    public void copy(Node node, ContainerNode dest, String newName) throws ByteLimitExceededException {
+        if (node == null || dest == null) {
+            throw new IllegalArgumentException("args cannot be null");
+        }
+        if (node.parent == null || dest.parent == null) {
+            throw new IllegalArgumentException("args must both be peristent nodes before copy");
+        }
+
+        NodeUtil nut = new NodeUtil(rootPath, rootURI, groupCache, quotaImpl);
+        Subject caller = AuthenticationUtil.getCurrentSubject();
+        PosixPrincipal owner = identityManager.addToCache(caller);
+
+        LocalServiceURI loc = new LocalServiceURI(getResourceID());
+        VOSURI srcURI = loc.getURI(node);
+        VOSURI destURI = loc.getURI(dest);
+
+        try {
+            nut.copy(srcURI, destURI, owner, newName);
+        } catch (IOException ex) {
+            // NodeUtil has already removed the partial copy
+            if (NodeUtil.isQuotaExceeded(ex)) {
+                throw new ByteLimitExceededException("quota exceeded: failed to copy " + srcURI.getPath()
+                        + " -> " + destURI.getPath(), -1L);
+            }
+            throw new RuntimeException("failed to copy " + srcURI.getPath() + " -> " + destURI.getPath(), ex);
+        }
+    }
+
     @Override
     public void delete(Node node) throws TransientException {
         NodeUtil nut = new NodeUtil(rootPath, rootURI, groupCache, quotaImpl);

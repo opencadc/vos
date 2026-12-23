@@ -105,6 +105,16 @@ public class TransferTest extends org.opencadc.conformance.vos.TransferTest {
         // enables testDataNodePermission, AUTH_TEST_CERT user is a member of AUTH_TEST_GROUP.
         super.enableTestDataNodePermission(Constants.AUTH_TEST_GROUP, Constants.AUTH_TEST_CERT);
         super.rootTestFolderName = Constants.TEST_PATH;
+
+        // copyNode is implemented by cavern
+        super.enableTestCopy();
+
+        // pullToVoSpace/pushFromVoSpace need the deployment under test to allow its own files
+        // endpoint in org.opencadc.cavern.thirdParty.allowedURL; enable with the environment variable
+        // CAVERN_INTTEST_THIRD_PARTY=true (environment, because gradle does not pass -D to the test JVM)
+        if ("true".equals(System.getenv("CAVERN_INTTEST_THIRD_PARTY"))) {
+            super.enableTestThirdPartyTransfer();
+        }
     }
     
     @Test
